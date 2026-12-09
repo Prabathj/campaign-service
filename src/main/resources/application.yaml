@@ -1,0 +1,76 @@
+spring:
+  application:
+    name: campaign-service
+  cloud:
+    aws:
+      region:
+        static: ${AWS_REGION:ap-southeast-2}
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: ${AUTH0_ISSUER_URI} # https://dev-ewoobsyz4fzut37h.us.auth0.com/
+          audiences:
+            - ${AUTH0_AUDIENCE}  #https://api.msms.com
+      client:
+        registration:
+          account-service:  # Which outbound connection this configuration serve
+            provider: auth0-account
+            client-id: ${AUTH0_M2M_CLIENT_ID} #'msms-campaign-service' client-id
+            client_secret: ${AUTH0_M2M_CLIENT_SECRET} #'msms-campaign-service' client-secret
+            authorization_grant_type: client_credentials
+            client-authentication-method: client_secret_post
+            scope:
+              - reserve:credit
+
+        provider:
+          auth0-account:
+            token-uri: ${AUTH0_ISSUER_URI}oauth/token
+
+  kafka:
+    consumer:
+      group-id: campaign-service
+      #Ask native engine to turn off auto offset commit
+      enable-auto-commit: false
+      #Tells Kafka where consumer group (campaign-service) should start reading messages
+      #Only triggers the very first time your application connects to Kafka
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+
+    listener:
+      #Take the responsibility of offset commit to listener with @KafkaListener
+      #Spring will handle this automatically
+      ack-mode: record
+
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/campaign_db}
+    username: ${DB_USERNAME:postgres}
+    password: ${DB_PASSWORD:postgres}
+    driver-class-name: org.postgresql.Driver
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    show-sql: true
+  flyway:
+    enabled: true
+
+app:
+  account:
+    base-url: ${ACCOUNT_SERVICE_BASE_URL:http://localhost:8082}
+    audience: ${AUTH0_ACCOUNT_AUDIENCE} # https://api.msms.com/accounts
+    connect-timeout: 2s
+    read-timeout: 5s
+  outbox:
+    max-attempts: 10
+    poll-delay-ms: 1000
+  upload:
+    bucket: ${CAMPAIGN_UPLOAD_BUCKET}
+    url-validity: 15m
+  messaging:
+    processing-topic: msms.campaign.processing-requested.v1
+    ready-topic: msms.campaign.ready.v1
+    processing-failed-topic: msms.campaign.file-processing-failed.v1
+    execution-requested-queue: msms.campaign.execution-requested.v1
+    retry:
+      max-attempts: 4

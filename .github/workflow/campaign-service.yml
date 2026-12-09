@@ -1,0 +1,156 @@
+
+#Before running it, you need:
+#  - An existing ECR repository, ECS cluster, and ECS service.
+#  - Your ECS task definition saved as .aws/task-definition.json
+#  - An AWS role configured to trust GitHub OIDC, with ECR and ECS deployment permissions.
+#  - GitHub variables AWS_DEPLOY_ROLE_ARN and STAGING_BASE_URL.
+#  - An accessible health endpoint that returns a failure HTTP status when unhealthy.
+
+
+name: Campaign Service CI/CD
+
+on: #GitHub events
+  pull_request:
+    branches: [main]
+  push: #Merge
+    branches: [main]
+
+#We declare the permissions the job needs, and GitHub issues or allows tokens accordingly.
+permissions:  #GitHub access permissions for this workflow
+  contents: read    #Allows the workflow to read repository content
+
+env:  #Reusable values
+  AWS_REGION: ap-southeast-2
+  ECR_REPOSITORY: campaign-service
+  ECS_CLUSTER: staging-cluster      #Cluster containing your ECS service
+  ECS_SERVICE: campaign-service     #Service to update during deployment
+  CONTAINER_NAME: campaign-service  #Container entry to update inside the task definition
+
+jobs:
+  # ---------- CI ----------
+  test: #Builds and validates your Spring Boot application
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        #This action already build action in GitHub, we resue it with 'uses'
+        #It puts your repository’s code onto the runner so subsequent steps can access it
+        uses: actions/checkout@v6
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Build and test
+        # Execute a shell command, basically run below command
+        run: ./mvnw -B verify
+
+      # Transfer the tested JAR to the deployment job.
+      - name: Upload application JAR
+        if: github.event_name == 'push' # Runs only on pushes to main (Merge)
+        uses: actions/upload-artifact@v4
+        with:
+          name: application-jar # Stores file under 'application-jar' storage in GitHub server
+          path: target/*.jar    # Where the files are on the runner
+          if-no-files-found: error
+
+  # ---------- CD ----------
+  deploy:
+    needs: test   #Waits for the test job to succeed
+
+    # PRs run tests only; pushes to main (Merge) also need deployment.
+    if: github.event_name == 'push'
+
+    runs-on: ubuntu-latest
+    environment: staging
+
+    permissions:      #GitHub access permissions for this workflow
+      contents: read  #Allows the workflow to read repository content
+      id-token: write #Allows the job to request a GitHub OIDC token for AWS authentication
+
+    # Avoid overlapping deployments to this service.
+    concurrency:
+      group: campaign-service-staging
+      cancel-in-progress: false #If another deployment is running, we wait it finish.
+
+    steps:
+      - name: Checkout code
+        #Puts your repository’s code onto the runner for CD, Dockerfile & .aws/task-definition.json is important
+        uses: actions/checkout@v6
+
+      - name: Download tested JAR   #Via the CI job
+        uses: actions/download-artifact@v4
+        with:
+          name: application-jar   #storage name
+          path: target            #Path
+
+      - name: Authenticate to AWS using OIDC
+        # Requests an OIDC token from GitHub.
+        # Sends it to AWS STS, requesting the specified IAM role.
+        # Receives temporary AWS credentials if the role’s trust policy allows it.
+        # Makes those credentials available to subsequent steps in this job
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          #GitHub Actions variable containing the role identifier
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR  # After login, Docker can then push images to the registry
+        id: ecr             # Later steps can reference this step’s output via 'ecr'
+                            # which contains the registry address like 123456789012.dkr.ecr.ap-southeast-2.amazonaws.com
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push Docker image
+        id: image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }} # Refer previous step outputs
+          IMAGE_TAG: ${{ github.sha }}                # commit SHA to identify the code version
+        # '|' - Preserve the following lines as a multiline string
+        # run - Executes that string as a shell script
+        run: |
+          IMAGE="$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"   #Full image address
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"                           #Push it to ECR
+          echo "uri=$IMAGE" >> "$GITHUB_OUTPUT"          #Make the image address available to later steps 
+
+      - name: Update image in task definition # Updates task definition file to reference the image we just pushed.
+        id: task
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: .aws/task-definition.json    # Path to the existing JSON file on the runner
+          container-name: ${{ env.CONTAINER_NAME }}     # Which container entry to update
+          image: ${{ steps.image.outputs.uri }}         # Full ECR image address from the previous step
+
+      - name: Deploy to ECS
+        # Register a new task definition revision, sends the updated JSON configuration to AWS. ECS creates a new revision.
+        # then Update the ECS service:
+        # For our rolling deployment, ECS then:
+        #   Starts new tasks on Fargate, pulling the new image from ECR.
+        #   Checks their health.
+        #   Gradually replaces the old tasks according to the service’s deployment settings.
+
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.task.outputs.task-definition }}
+          service: ${{ env.ECS_SERVICE }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: true      #Makes the action wait for ECS to reach a stable state
+
+      - name: Check application health
+        # Checks that the endpoint returns a successful HTTP response
+        env:
+          BASE_URL: ${{ vars.STAGING_BASE_URL }}
+        run: |
+          curl --fail --silent --show-error \
+            --connect-timeout 10 \
+            --max-time 30 \
+            "$BASE_URL/actuator/health"
+
+      - name: Run smoke tests
+        env:
+          BASE_URL: ${{ vars.STAGING_BASE_URL }}
+          ACCESS_TOKEN: ${{ secrets.STAGING_SMOKE_ACCESS_TOKEN }}
+        run: bash tests/smoke/campaign-smoke.sh
